@@ -1000,6 +1000,14 @@ void ThumbnailBloomEffect::watch(EffectWindow *w)
     connect(w, &EffectWindow::windowDesktopsChanged, this, &ThumbnailBloomEffect::scheduleRelayout);
     connect(w, &EffectWindow::windowHiddenChanged, this, &ThumbnailBloomEffect::scheduleRelayout);
     connect(w, &EffectWindow::windowModalityChanged, this, &ThumbnailBloomEffect::scheduleRelayout);
+    // Only reaching or leaving full transparency changes relevance; an opacity
+    // rule merely dimming a window is no layout input.
+    connect(w, &EffectWindow::windowOpacityChanged, this,
+        [this](EffectWindow *, qreal oldOpacity, qreal newOpacity) {
+            if ((oldOpacity <= 0.0) != (newOpacity <= 0.0)) {
+                scheduleRelayout();
+            }
+        });
     connect(w, &EffectWindow::windowStartUserMovedResized, this,
         &ThumbnailBloomEffect::scheduleRelayout);
     connect(w, &EffectWindow::windowFinishUserMovedResized, this,
@@ -2118,6 +2126,13 @@ bool ThumbnailBloomEffect::isRelevant(EffectWindow *w) const
         return false;
     }
     if (w->isUtility() || w->isToolbar() || w->isOutline() || w->isInputMethod()) {
+        return false;
+    }
+    // A window fully transparent shows nothing and hides nothing, and one kept
+    // out of the switcher is a helper surface rather than something to navigate
+    // to (the Overview drops those as well). Both mark the helpers that are
+    // ordinary toplevels otherwise, the Xwayland video bridge among them.
+    if (w->opacity() <= 0.0 || w->isSkipSwitcher()) {
         return false;
     }
 
