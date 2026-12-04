@@ -2135,6 +2135,14 @@ bool ThumbnailBloomEffect::isRelevant(EffectWindow *w) const
     if (w->opacity() <= 0.0 || w->isSkipSwitcher()) {
         return false;
     }
+    // A window the shell put at an exact spot of its own (a plasma surface with a
+    // position set, or one opened under the cursor) is anchored to something on
+    // screen, while KWin types it as an ordinary toplevel: a plasma Dialog of the
+    // Normal, DialogWindow or PopupMenu type sets no other role and no skip flags
+    // on Wayland. isPlaceable() is the one place KWin keeps that answer.
+    if (const Window *window = w->window(); window && !window->isPlaceable()) {
+        return false;
+    }
 
     return w->isNormalWindow() || w->isDialog();
 }
