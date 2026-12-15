@@ -156,6 +156,41 @@ static bool coversEnough(const QRegion &region, const QRect &rect, qreal fractio
     return covered > 0 && covered >= qreal(rect.width()) * rect.height() * fraction;
 }
 
+/*! How much of a rectangle is hidden, and where the hidden part lies. */
+struct Coverage
+{
+    qreal fraction = 0; //!< hidden share of the rectangle's area, 0.0-1.0
+    QPointF centroid; //!< centre of mass of the hidden part; the rectangle's centre when none is
+};
+
+/*!
+ * Measures how much of \a rect the region \a cover hides.
+ *
+ * Needed to pull a thumbnail towards the part of its window that went out of
+ * sight. The region is a union, so a spot hidden by three windows weighs as
+ * much as one hidden by a single window: only the area matters, never how many
+ * windows pile up over it.
+ */
+static Coverage coverageOf(const QRegion &cover, const QRect &rect)
+{
+    qreal hidden = 0;
+    qreal sumX = 0;
+    qreal sumY = 0;
+    // QRegion keeps its rectangles disjoint, so their areas simply add up.
+    for (const QRect &part : cover.intersected(rect)) {
+        const qreal area = qreal(part.width()) * part.height();
+        hidden += area;
+        sumX += area * (part.x() + part.width() * 0.5);
+        sumY += area * (part.y() + part.height() * 0.5);
+    }
+
+    const qreal total = qreal(rect.width()) * rect.height();
+    if (hidden <= 0 || total <= 0) {
+        return { 0, QRectF(rect).center() };
+    }
+    return { std::min(hidden / total, 1.0), { sumX / hidden, sumY / hidden } };
+}
+
 /*! Squared distance between two points; good enough for comparing candidates. */
 static qreal distanceSquared(const QPointF &a, const QPointF &b)
 {
@@ -495,10 +530,23 @@ static QList<Placement> runPass(const QList<LayoutWindow> &stack, std::vector<bo
     uncovered -= seed;
     free = area;
     free -= seed;
+
+    // Screen average: centres of the windows already passed on the walk,
+    // weighted by their extent along each axis.
     qreal coveredPosSumX = 0.0;
     qreal coveredPosSumY = 0.0;
     qreal coveredWeightSumX = 0.0;
     qreal coveredWeightSumY = 0.0;
+    const auto addToAverage = [&](const QRect &geometry) {
+        coveredWeightSumX += geometry.width();
+        coveredPosSumX += geometry.center().x() * geometry.width();
+        coveredWeightSumY += geometry.height();
+        coveredPosSumY += geometry.center().y() * geometry.height();
+    };
+
+    // Everything above the window at hand that stays where it is and so hides
+    // it: ignored windows and backdrops included, placed thumbnails not.
+    QRegion cover;
 
     QList<Placement> placements;
     qreal scaleSum = 0;
@@ -526,21 +574,27 @@ static QList<Placement> runPass(const QList<LayoutWindow> &stack, std::vector<bo
         // not already hidden. A backdrop is in nobody's way, which is what lets
         // a screen filled by one window still show thumbnails over it.
         if (!bloomed[i]) {
+            cover += geometry;
             if (!window.backdrop) {
                 uncovered -= grown(geometry, options.margin);
-                coveredWeightSumX += geometry.width();
-                coveredPosSumX += geometry.center().x() * geometry.width();
-                coveredWeightSumY += geometry.height();
-                coveredPosSumY += geometry.center().y() * geometry.height();
+                addToAverage(geometry);
             }
             continue;
         }
         ++count;
 
-        QPointF coveredAvg = {
-            coveredWeightSumX > 0.0 ? coveredPosSumX / coveredWeightSumX : window.geometry.x(),
-            coveredWeightSumY > 0.0 ? coveredPosSumY / coveredWeightSumY : window.geometry.y(),
+        // Where the thumbnail is drawn to within a band: the screen average for
+        // a window that is mostly hidden, the hidden part of the window itself
+        // for one barely covered, and a smooth blend of the two in between. A
+        // window only grazed is still mostly where it was, so its thumbnail
+        // stays near that rather than following the rest of the screen.
+        const Coverage coverage = coverageOf(cover, geometry);
+        const QPointF screenAvg = {
+            coveredWeightSumX > 0.0 ? coveredPosSumX / coveredWeightSumX : coverage.centroid.x(),
+            coveredWeightSumY > 0.0 ? coveredPosSumY / coveredWeightSumY : coverage.centroid.y(),
         };
+        const QPointF coveredAvg
+            = screenAvg * coverage.fraction + coverage.centroid * (1.0 - coverage.fraction);
 
         std::optional<SizedSlot> slot
             = searchSlot(free, window.geometry, startScale, options, packed, coveredAvg);
@@ -561,10 +615,8 @@ static QList<Placement> runPass(const QList<LayoutWindow> &stack, std::vector<bo
             auto g = grown(geometry, options.margin);
             free -= g;
             uncovered -= g;
-            coveredWeightSumX += geometry.width();
-            coveredPosSumX += geometry.center().x() * geometry.width();
-            coveredWeightSumY += geometry.height();
-            coveredPosSumY += geometry.center().y() * geometry.height();
+            cover += geometry;
+            addToAverage(geometry);
             continue;
         }
 
@@ -573,10 +625,7 @@ static QList<Placement> runPass(const QList<LayoutWindow> &stack, std::vector<bo
         auto g = grown(slot->rect, options.margin);
         free -= g;
         uncovered -= g;
-        coveredWeightSumX += geometry.width();
-        coveredPosSumX += geometry.center().x() * geometry.width();
-        coveredWeightSumY += geometry.height();
-        coveredPosSumY += geometry.center().y() * geometry.height();
+        addToAverage(geometry);
     }
 
     if (averageScale) {
